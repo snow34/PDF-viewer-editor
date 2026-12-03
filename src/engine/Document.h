@@ -17,6 +17,9 @@ namespace engine {
 class Document {
 public:
     static std::unique_ptr<Document> open(const QString &path, QString *error);
+    // Opens a PDF held in memory (an edited document). `displayPath` is what
+    // info().path reports.
+    static std::unique_ptr<Document> openBuffer(const QByteArray &pdf, const QString &displayPath, QString *error);
     ~Document();
 
     Document(const Document &) = delete;
@@ -53,6 +56,7 @@ public:
 
 private:
     Document() = default;
+    static std::unique_ptr<Document> openImpl(const QString &path, const QByteArray *pdf, QString *error);
     void readInfo(const QString &path);
 
     // A page prepared for drawing: kept for the last few pages used, so

@@ -3,8 +3,14 @@
 #include "ui/MainWindow.h"
 #include "ui/PageView.h"
 #include "ui/PreflightPanel.h"
+#include "engine/Document.h"
+#include "engine/Edit.h"
 
 #include <QCheckBox>
+#include <QDialog>
+#include <QDoubleSpinBox>
+#include <QFileDialog>
+#include <QRadioButton>
 #include <QComboBox>
 #include <QPushButton>
 #include <QScrollBar>
@@ -75,7 +81,7 @@ class TestUi : public QObject {
     QAction *action(const char *text) const
     {
         for (QAction *a : window->actions())
-            if (a->text().remove('&') == QLatin1String(text))
+            if (a->text().remove('&') == QString::fromUtf8(text))
                 return a;
         return nullptr;
     }
@@ -96,6 +102,7 @@ private slots:
         QSettings().clear();
         qputenv("PREPRESSPDF_CONFIG_DIR", configDir.path().toLocal8Bit());
         window = new MainWindow;
+        window->setConfirmDiscard(false); // no "save changes?" questions during the tests
         window->show();
         QVERIFY(QTest::qWaitForWindowExposed(window));
         inks = window->findChild<QTreeWidget *>(QStringLiteral("inks"));
@@ -542,9 +549,141 @@ private slots:
         QTRY_VERIFY(view->isComplete());
     }
 
+    void pageOperations()
+    {
+        const QString source = QStringLiteral(TEST_DATA_DIR "/x1a_two_pages.pdf"); // page 1 black, page 2 red
+        QFile originalFile(source);
+        QVERIFY(originalFile.open(QIODevice::ReadOnly));
+        const QByteArray originalBytes = originalFile.readAll();
+        originalFile.close();
+
+        openAndWait("x1a_two_pages.pdf");
+        auto *thumbs = window->findChild<QListWidget *>(QStringLiteral("thumbnails"));
+        auto pageCount = [this] { return view->pageCount(); };
+        auto select = [thumbs](std::initializer_list<int> rows) {
+            thumbs->clearSelection();
+            for (int r : rows)
+                thumbs->item(r)->setSelected(true);
+        };
+        auto reddish = [](QColor c) { return c.red() > 180 && c.green() < 100 && c.blue() < 100; };
+        QVERIFY(!window->hasUnsavedChanges());
+        QVERIFY(!action("Save")->isEnabled());
+
+        // Insert a blank page after page 1, then undo and redo it.
+        select({ 0 });
+        QVERIFY2(action("Insert blank page"), "no action Insert blank page");
+        action("Insert blank page")->trigger();
+        QTRY_VERIFY(!window->editInProgress());
+        QTRY_COMPARE(pageCount(), 3);
+        QTRY_VERIFY(view->isComplete());
+        QVERIFY(window->windowTitle().startsWith("x1a_two_pages.pdf*"));
+        QVERIFY(window->hasUnsavedChanges());
+        QCOMPARE(thumbs->count(), 3);
+        QTRY_COMPARE(shown(150, 150, 1), QColor(Qt::white)); // the blank page
+        QVERIFY(action("Undo: Inserted a blank page"));
+        QVERIFY2(action("Undo: Inserted a blank page"), "no action Undo: Inserted a blank page");
+        action("Undo: Inserted a blank page")->trigger();
+        QTRY_VERIFY(!window->editInProgress());
+        QTRY_COMPARE(pageCount(), 2);
+        QTRY_VERIFY(!window->windowTitle().contains('*')); // back to the file as it is
+        QVERIFY2(action("Redo: Inserted a blank page"), "no action Redo: Inserted a blank page");
+        action("Redo: Inserted a blank page")->trigger();
+        QTRY_VERIFY(!window->editInProgress());
+        QTRY_COMPARE(pageCount(), 3);
+
+        // Rotate the red page (now page 3) a quarter turn: its square at
+        // view (100..150, 150..200) moves to (100..150, 100..150).
+        QTRY_VERIFY(view->isComplete());
+        QVERIFY(!reddish(shown(125, 300 - 125, 2)));
+        select({ 2 });
+        QVERIFY2(action("Rotate pages right"), "no action Rotate pages right");
+        action("Rotate pages right")->trigger();
+        QTRY_VERIFY(!window->editInProgress());
+        QTRY_VERIFY(view->isComplete() && reddish(canvas->grab().toImage().pixelColor(viewPos(125, 125, 2))));
+
+        // Delete the blank page, then drag the red page to the front.
+        select({ 1 });
+        QVERIFY2(action("Delete pages"), "no action Delete pages");
+        action("Delete pages")->trigger();
+        QTRY_VERIFY(!window->editInProgress());
+        QTRY_COMPARE(pageCount(), 2);
+        QTRY_VERIFY(view->isComplete());
+        thumbs->model()->moveRow(QModelIndex(), 1, QModelIndex(), 0); // what a drop in the list does
+        QCoreApplication::processEvents(); // the move is handled once the drop is over
+        QTRY_VERIFY(!window->editInProgress());
+        QTRY_VERIFY(view->isComplete() && reddish(canvas->grab().toImage().pixelColor(viewPos(125, 125, 0))));
+        QTRY_VERIFY(shown(150, 150, 1).lightness() < 40); // black page second
+
+        // Page boxes for all pages through the dialog: 50 x 50 mm trim, 3 mm bleed.
+        QTimer::singleShot(0, this, [] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            QVERIFY(dialog);
+            dialog->findChild<QRadioButton *>("boxesAll")->setChecked(true);
+            auto *trim = dialog->findChild<QComboBox *>("trimMode");
+            trim->setCurrentIndex(trim->findData(int(engine::BoxEdit::Trim::Size)));
+            dialog->findChild<QDoubleSpinBox *>("trimWidth")->setValue(50);
+            dialog->findChild<QDoubleSpinBox *>("trimHeight")->setValue(50);
+            auto *bleed = dialog->findChild<QComboBox *>("bleedMode");
+            bleed->setCurrentIndex(bleed->findData(int(engine::BoxEdit::Bleed::AroundTrim)));
+            if (qEnvironmentVariableIsSet("UI_SCREENSHOT"))
+                dialog->grab().save(qEnvironmentVariable("UI_SCREENSHOT") + ".boxes.png");
+            dialog->accept();
+        });
+        QVERIFY2(action("Page boxes…"), "no action Page boxes…");
+        action("Page boxes…")->trigger();
+        QTRY_VERIFY(window->statusBar()->currentMessage().contains("page boxes of 2 pages"));
+        QTRY_VERIFY(!window->editInProgress());
+
+        // Merge: insert all pages of ink_patches.pdf after the last page.
+        select({ 1 });
+        QTimer::singleShot(0, this, [] {
+            auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            QVERIFY(dialog);
+            dialog->selectFile(QStringLiteral(TEST_DATA_DIR "/ink_patches.pdf"));
+            QMetaObject::invokeMethod(dialog, "accept");
+        });
+        QVERIFY2(action("Insert pages from file…"), "no action Insert pages from file…");
+        action("Insert pages from file…")->trigger();
+        QTRY_COMPARE(pageCount(), 3);
+        QTRY_VERIFY(!window->editInProgress());
+        QTRY_VERIFY(window->findChild<QTreeWidget *>(QStringLiteral("inks"))->topLevelItemCount() == 5); // its spot ink
+        QCOMPARE(thumbs->count(), 3);
+        QVERIFY(thumbs->visualItemRect(thumbs->item(2)).isValid()); // and the list really shows it
+        if (qEnvironmentVariableIsSet("UI_SCREENSHOT")) {
+            QTRY_VERIFY(view->isComplete());
+            QTest::qWait(300); // thumbnails
+            window->grab().save(qEnvironmentVariable("UI_SCREENSHOT") + ".pages.png");
+        }
+
+        // Save: written, checked, then shown as the document.
+        QTemporaryDir out;
+        const QString saved = out.filePath("saved.pdf");
+        window->saveTo(saved);
+        QTRY_VERIFY_WITH_TIMEOUT(window->windowTitle().startsWith("saved.pdf –"), 15000);
+        QVERIFY(!window->hasUnsavedChanges());
+        QTRY_VERIFY(window->statusBar()->currentMessage().contains("Saved and checked"));
+        QString error;
+        auto doc = engine::Document::open(saved, &error);
+        QVERIFY2(doc, qPrintable(error));
+        QCOMPARE(doc->info().pageCount, 3);
+        QCOMPARE(doc->info().pdfxVersion, QStringLiteral("PDF/X-1a:2001")); // kept from the original
+        const engine::PageInfo first = doc->pageInfo(0);
+        QVERIFY(first.boxes.hasTrim && first.boxes.hasBleed);
+        QVERIFY(qAbs(first.boxes.trim.width() - 50 / 25.4 * 72) < 0.01);
+        QVERIFY(qAbs(first.boxes.bleed.width() - first.boxes.trim.width() - 2 * 3 / 25.4 * 72) < 0.01);
+        QCOMPARE(doc->pageInfo(2).spots, QStringList({ "PANTONE 185 C" }));
+        QVERIFY(!doc->pageInfo(2).boxes.hasArt);
+
+        // The original file was never touched.
+        QVERIFY(originalFile.open(QIODevice::ReadOnly));
+        QCOMPARE(originalFile.readAll(), originalBytes);
+
+        openAndWait("ink_patches.pdf");
+    }
+
     void defaultLayout()
     {
-        QCOMPARE(menuTitles(), QStringList({ "File", "Edit", "View", "Tools", "Window", "Help", "Customise" }));
+        QCOMPARE(menuTitles(), QStringList({ "File", "Edit", "View", "Pages", "Tools", "Window", "Help", "Customise" }));
         QCOMPARE(toolbarTexts().first(), QStringLiteral("Open…"));
         QVERIFY(qApp->styleSheet().isEmpty());
         QVERIFY(!QFile::exists(configDir.filePath("layout.json"))); // nothing written until dev mode
@@ -559,7 +698,7 @@ private slots:
         QVERIFY(guide.open(QIODevice::ReadOnly));
         QVERIFY(guide.readAll().contains("view.zoomIn"));
         // The generated files reproduce the standard layout exactly.
-        QCOMPARE(menuTitles(), QStringList({ "File", "Edit", "View", "Tools", "Window", "Help", "Customise" }));
+        QCOMPARE(menuTitles(), QStringList({ "File", "Edit", "View", "Pages", "Tools", "Window", "Help", "Customise" }));
     }
 
     void editingLayoutUpdatesTheRunningApp()
@@ -578,7 +717,7 @@ private slots:
     void brokenLayoutFallsBackToDefault()
     {
         writeFile("layout.json", "{ \"toolbar\": [ \n oops");
-        QTRY_COMPARE(menuTitles(), QStringList({ "File", "Edit", "View", "Tools", "Window", "Help", "Customise" }));
+        QTRY_COMPARE(menuTitles(), QStringList({ "File", "Edit", "View", "Pages", "Tools", "Window", "Help", "Customise" }));
         QVERIFY(window->statusBar()->currentMessage().contains("layout.json, line 2"));
     }
 
@@ -602,7 +741,7 @@ private slots:
         QStringList titles;
         for (QAction *a : safe.menuBar()->actions())
             titles << a->text().remove(QLatin1Char('&'));
-        QCOMPARE(titles, QStringList({ "File", "Edit", "View", "Tools", "Window", "Help", "Customise" }));
+        QCOMPARE(titles, QStringList({ "File", "Edit", "View", "Pages", "Tools", "Window", "Help", "Customise" }));
         QVERIFY(qApp->styleSheet().isEmpty());
     }
 

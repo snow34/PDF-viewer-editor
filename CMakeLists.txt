@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(PrepressPdf VERSION 0.5.1 LANGUAGES C CXX)
+project(PrepressPdf VERSION 0.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -40,6 +40,7 @@ add_library(engine STATIC
     src/engine/Compositor.cpp src/engine/Compositor.h
     src/engine/ProfileLibrary.cpp src/engine/ProfileLibrary.h
     src/engine/MuPdfUtil.h
+    src/engine/Edit.cpp src/engine/Edit.h
     src/preflight/Types.h src/preflight/Report.cpp
     src/preflight/Preflight.cpp src/preflight/Preflight.h
     src/preflight/Xmp.cpp src/preflight/Xmp.h
@@ -55,6 +56,7 @@ add_library(ui STATIC
     src/ui/Customization.cpp src/ui/Customization.h
     src/ui/MainWindow.cpp src/ui/MainWindow.h
     src/ui/PageView.cpp src/ui/PageView.h
+    src/ui/PageBoxesDialog.cpp src/ui/PageBoxesDialog.h
     src/ui/PreflightPanel.cpp src/ui/PreflightPanel.h
     src/ui/OutputPreviewPanel.cpp src/ui/OutputPreviewPanel.h
     src/ui/ProfileDialog.cpp src/ui/ProfileDialog.h
@@ -97,3 +99,9 @@ target_link_libraries(test_hidpi PRIVATE ui Qt6::Test)
 target_compile_definitions(test_hidpi PRIVATE TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data")
 add_test(NAME test_hidpi COMMAND test_hidpi)
 set_tests_properties(test_hidpi PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(test_edit tests/test_edit.cpp)
+target_link_libraries(test_edit PRIVATE engine Qt6::Test)
+target_compile_definitions(test_edit PRIVATE TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data")
+add_test(NAME test_edit COMMAND test_edit)
+set_tests_properties(test_edit PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

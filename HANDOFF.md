@@ -50,6 +50,9 @@ Tag pushes also publish, but the Claude cloud sandbox cannot push tags (403).
 - Separations list with per-plate show/hide; single plate shown as grey.
 - Ink % under cursor, total area coverage, 1/3x3/5x5 sampling.
 - Coverage highlight above a limit.
+- Page editing with safe saving (v0.6.0): reorder (drag), rotate, delete,
+  insert pages from files (merge), blank page, page boxes, undo/redo. See
+  "Page editing".
 - Continuous scrolling with tile rendering (v0.5.0): see "Rendering model".
 - PDF/X-4 XMP rules matched to an Acrobat Preflight comparison (v0.5.0).
 - Per-box overlay switches (trim, bleed, crop, art, media) and middle-button panning.
@@ -145,6 +148,7 @@ src/ui/
                      non-dockable QDockWidget ("outputPreview") owned by MainWindow:
                      the owner wants it as a separate draggable window
   ProfileDialog      profile management
+  PageBoxesDialog    TrimBox/BleedBox/CropBox/ArtBox rules -> engine::BoxEdit
   CompositeWorker    ink channels -> screen image per tile, on its own thread
   PreflightPanel     standard selector, Check/Stop, findings tree, report export
 src/preflight/       compiled into the engine library
@@ -156,6 +160,7 @@ tests/
   test_engine.cpp    ink values, overprint/knockout, boxes, PDF/X detection, profiles
   test_preflight.cpp one clean file, one file per violation: exact rule ids and bounds
   test_ui.cpp        drives the real MainWindow
+  test_edit.cpp      building edited files, page boxes, the check after saving
   test_hidpi.cpp     the window at scale factor 2: sharpness and readout per device pixel
 ```
 
@@ -296,6 +301,52 @@ Not covered by a committed test: output intents with an embedded profile
 redistributable CMYK profile is in the repo. Checked by hand with the
 Ghostscript file only.
 
+## Page editing (v0.6.0)
+
+Owner asked for: page boxes, reorder/rotate/delete, insert/merge. Split /
+extract was offered and left for later.
+
+- `src/engine/Edit.{h,cpp}`. An edit is an `EditState`: a list of output
+  pages, each `{file, page, blank, rotate, boxes}` taken from
+  `files[0]` (the document) or an inserted file. **Every change rebuilds the
+  whole document from the untouched source files** (`buildPdf`), so undo is
+  just a stack of states (`MainWindow::m_undo`).
+- `buildPdf`: opens `files[0]` with MuPDF, grafts pages from other files
+  (`pdf_graft_mapped_page`, one graft map per file), pushes inherited
+  Resources/MediaBox/CropBox/Rotate down onto each page, **replaces the page
+  tree with one flat /Pages node** (not `pdf_rearrange_pages`: its signature
+  differs between MuPDF 1.23 and 1.28), applies rotation and `BoxEdit`s, and
+  writes with `garbage` only (streams are not recompressed). The catalog
+  (output intents, XMP, Info, OCProperties, ...) is the original's.
+- `RenderWorker::applyEdits` builds the PDF and shows it via
+  `Document::openBuffer`; `info().path` stays the original path.
+  `MainWindow::editInProgress()` is true until the result arrives (tests wait
+  on it).
+- `saveVerified`: writes to a temporary file next to the target, runs
+  `verifySaved`, then moves it into place (an existing target is renamed to
+  `.previous` first and restored on failure). `verifySaved` checks: opens
+  without repair (`pdf_was_repaired`), page count, per page the decompressed
+  content streams and the resource names equal the source page's, rotation,
+  and for pages with unchanged placement an identical render at 18 dpi.
+  qpdf is **not** used (no extra dependency on Windows).
+- Save rules (owner: "never overwrite unless explicitly chosen"): Save acts
+  as Save As unless the current file was written by this app in this session
+  (`m_savedThisSession`); choosing the original's name shows a warning. After
+  saving, the saved file is reopened as the document (undo history cleared,
+  view kept via `m_keepView`).
+- Pages panel: ExtendedSelection + InternalMove in IconMode with Static
+  movement (Qt then moves model rows); `rowsMoved` is handled queued, the new
+  order read from each item's `Qt::UserRole` (its page index when the list
+  was built). A real mouse drag cannot be simulated in the offscreen tests;
+  the test calls `model()->moveRow`, which is what the drop does.
+- Known limits: outline entries, links and the structure tree that point at
+  deleted pages keep pointing at page objects that are no longer in the page
+  tree; AcroForm fields of deleted pages are not removed; every edit
+  rewrites the whole document in memory (slow for very large files); the
+  dialog's starting values for pages with /Rotate are in the rotated frame;
+  dates in Info/XMP are not updated on save.
+- Tests: `tests/test_edit.cpp` (engine) and `TestUi::pageOperations`.
+
 ## Developer mode (GUI customisation)
 
 Owner's request: a way to change how the GUI looks and is laid out without
@@ -385,10 +436,11 @@ rendered area, y down, view rotation already applied (`viewMatrix` in
 1. Finish phase 1 (list above). Suggested first: the continuous-scroll /
    visible-region rendering redesign.
 2. Phase 2 remainder — fix-ups with before/after preview (output intent,
-   RGB/Lab -> CMYK, spot remap, font embedding, page boxes, transparency
-   flattening, PDF/X metadata). These write files, so they need the safe-save
-   rules listed under phase 3 first. Also PDF/X-6.
-3. Phase 3 — `src/edit/`: page operations and object tools. Safety rules:
+   RGB/Lab -> CMYK, spot remap, font embedding, transparency flattening,
+   PDF/X metadata). Build them on `EditState`/`buildPdf`/`saveVerified`
+   (page boxes already are). Content-changing fix-ups need `verifySaved` to
+   accept intended content changes per page. Also PDF/X-6.
+3. Phase 3 — object tools (page operations are done). Safety rules:
    every edit on MuPDF's undo journal; rewrite only touched pages' content
    streams; never save in place silently; after save re-open, run a qpdf
    structural check, re-render and pixel-compare (untouched pages identical,

@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 
 #include "OutputPreviewPanel.h"
+#include "PageBoxesDialog.h"
 #include "PageView.h"
 #include "PreflightPanel.h"
 #include "ProfileDialog.h"
@@ -12,6 +13,7 @@
 
 #include <cmath>
 #include <tuple>
+#include <QCloseEvent>
 #include <QDesktopServices>
 #include <QHBoxLayout>
 #include <QMenu>
@@ -58,6 +60,7 @@ MainWindow::MainWindow(bool safeMode) : m_safeMode(safeMode)
     qRegisterMetaType<QList<engine::PageInfo>>();
     qRegisterMetaType<TileKey>();
     qRegisterMetaType<QList<TileKey>>();
+    qRegisterMetaType<engine::EditState>();
 
     // Created before anything that can make the system send a resize event:
     // on Windows that happens while the panels below are still being built.
@@ -104,6 +107,15 @@ MainWindow::MainWindow(bool safeMode) : m_safeMode(safeMode)
     m_thumbnails->setFlow(QListView::TopToBottom);
     m_thumbnails->setWrapping(false);
     m_thumbnails->setMovement(QListView::Static);
+    // Select several pages with Ctrl/Shift; drag them to reorder.
+    m_thumbnails->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_thumbnails->setDragDropMode(QAbstractItemView::InternalMove);
+    m_thumbnails->setDefaultDropAction(Qt::MoveAction);
+    m_thumbnails->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_thumbnails, &QWidget::customContextMenuRequested, this, &MainWindow::showThumbnailMenu);
+    // Handled once the drop has finished, not while the list is moving rows.
+    connect(m_thumbnails->model(), &QAbstractItemModel::rowsMoved, this, &MainWindow::onThumbnailsReordered,
+            Qt::QueuedConnection);
     m_thumbnails->setSpacing(6);
     m_thumbnails->setMinimumWidth(kThumbnailSize + 40);
     m_thumbnails->setMaximumWidth(kThumbnailSize + 60);
@@ -197,6 +209,23 @@ MainWindow::MainWindow(bool safeMode) : m_safeMode(safeMode)
         m_preflight->setReport(report);
         updateBanner();
     });
+    connect(this, &MainWindow::requestEdits, m_worker, &RenderWorker::applyEdits);
+    connect(this, &MainWindow::requestSave, m_worker, &RenderWorker::save);
+    connect(m_worker, &RenderWorker::documentEdited, this, &MainWindow::onDocumentEdited);
+    connect(m_worker, &RenderWorker::saveFinished, this, &MainWindow::onSaveFinished);
+    connect(m_worker, &RenderWorker::editFailed, this, [this](const QString &error, int editId) {
+        if (editId != m_editId)
+            return;
+        // Go back to the last state that worked.
+        if (!m_undo.isEmpty()) {
+            m_edit = m_undo.takeLast();
+            m_undoText.removeLast();
+        }
+        updateEditActions();
+        m_editShown = editId;
+        QMessageBox::warning(this, tr("Edit pages"), tr("The change could not be made:\n\n%1").arg(error));
+        sendEdit(m_page);
+    });
     connect(m_worker, &RenderWorker::openFailed, this, [this](const QString &path, const QString &error) {
         QMessageBox::warning(this, windowTitle(),
                              tr("Could not open %1\n\n%2").arg(QDir::toNativeSeparators(path), error));
@@ -268,7 +297,47 @@ void MainWindow::buildActions()
                     QKeySequence(tr("Ctrl+D"))),
             &QAction::triggered, this, &MainWindow::showProperties);
     connect(addItem(QStringLiteral("file.quit"), tr("&Quit"), tr("Close the app"), QKeySequence::Quit),
-            &QAction::triggered, qApp, &QApplication::quit);
+            &QAction::triggered, this, &QWidget::close); // closing asks about unsaved changes
+    m_saveAction = addItem(QStringLiteral("file.save"), tr("&Save"), tr("Save the edited document"), QKeySequence::Save);
+    connect(m_saveAction, &QAction::triggered, this, &MainWindow::save);
+    connect(addItem(QStringLiteral("file.saveAs"), tr("Save &as…"), tr("Save the document under a new name"),
+                    QKeySequence::SaveAs),
+            &QAction::triggered, this, &MainWindow::saveAs);
+
+    m_undoAction = addItem(QStringLiteral("edit.undo"), tr("&Undo"), tr("Undo the last page change"), QKeySequence::Undo);
+    connect(m_undoAction, &QAction::triggered, this, &MainWindow::undo);
+    m_redoAction = addItem(QStringLiteral("edit.redo"), tr("&Redo"), tr("Redo the page change that was undone"),
+                           QKeySequence::Redo);
+    connect(m_redoAction, &QAction::triggered, this, &MainWindow::redo);
+
+    // Pages menu: changes to the document's pages, all undoable.
+    connect(addItem(QStringLiteral("pages.rotateLeft"), tr("Rotate pages &left"),
+                    tr("Turn the selected pages 90° anticlockwise in the document")),
+            &QAction::triggered, this, [this] { rotatePages(-90); });
+    connect(addItem(QStringLiteral("pages.rotateRight"), tr("Rotate pages &right"),
+                    tr("Turn the selected pages 90° clockwise in the document")),
+            &QAction::triggered, this, [this] { rotatePages(90); });
+    connect(addItem(QStringLiteral("pages.rotate180"), tr("Rotate pages &180°"),
+                    tr("Turn the selected pages upside down in the document")),
+            &QAction::triggered, this, [this] { rotatePages(180); });
+    connect(addItem(QStringLiteral("pages.delete"), tr("&Delete pages"), tr("Remove the selected pages")),
+            &QAction::triggered, this, &MainWindow::deletePages);
+    connect(addItem(QStringLiteral("pages.insertFile"), tr("&Insert pages from file…"),
+                    tr("Insert all pages of other PDFs after the selected page (merge)")),
+            &QAction::triggered, this, &MainWindow::insertPagesFromFiles);
+    connect(addItem(QStringLiteral("pages.insertBlank"), tr("Insert &blank page"),
+                    tr("Insert an empty page of the same size after the selected page")),
+            &QAction::triggered, this, &MainWindow::insertBlankPage);
+    connect(addItem(QStringLiteral("pages.boxes"), tr("Page &boxes…"),
+                    tr("Set the TrimBox, BleedBox, CropBox and ArtBox")),
+            &QAction::triggered, this, &MainWindow::editPageBoxes);
+
+    // In the Pages panel the Delete key removes the selected pages.
+    auto *deleteKey = new QAction(this);
+    deleteKey->setShortcut(QKeySequence::Delete);
+    deleteKey->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    connect(deleteKey, &QAction::triggered, this, &MainWindow::deletePages);
+    m_thumbnails->addAction(deleteKey);
 
     connect(addItem(QStringLiteral("view.zoomIn"), tr("Zoom &in"), tr("Zoom in"), QKeySequence::ZoomIn),
             &QAction::triggered, this, [this] { zoomBy(1); });
@@ -293,7 +362,7 @@ void MainWindow::buildActions()
                     QKeySequence(Qt::Key_PageDown)),
             &QAction::triggered, this, [this] { goToPage(m_page + 1); });
 
-    connect(addItem(QStringLiteral("view.rotateLeft"), tr("Rotate &left"), tr("Turn the view 90° anticlockwise"),
+    connect(addItem(QStringLiteral("view.rotateLeft"), tr("Rotate &left"), tr("Turn the view 90° anticlockwise (the file is not changed)"),
                     QKeySequence(tr("Ctrl+Shift+-"))),
             &QAction::triggered, this, [this] { rotateBy(-90); });
     connect(addItem(QStringLiteral("view.rotateRight"), tr("Rotate &right"), tr("Turn the view 90° clockwise"),
@@ -582,6 +651,8 @@ void MainWindow::chooseFile()
 
 void MainWindow::openFile(const QString &path)
 {
+    if (!confirmDiscard())
+        return;
     m_worker->setLatestBatch(++m_batchId); // stop drawing tiles of the current file first
     emit requestOpen(QFileInfo(path).absoluteFilePath());
 }
@@ -590,6 +661,12 @@ void MainWindow::onOpened(const engine::DocumentInfo &info, const QList<engine::
 {
     m_info = info;
     m_pages = pages;
+    m_edit = engine::EditState::original(info.path, info.pageCount);
+    m_undo.clear();
+    m_redo.clear();
+    m_undoText.clear();
+    m_redoText.clear();
+    m_dirty = false;
     m_sizes.clear();
     for (const engine::PageInfo &page : pages)
         m_sizes.append(page.size);
@@ -631,12 +708,365 @@ void MainWindow::onOpened(const engine::DocumentInfo &info, const QList<engine::
     refreshProfiles();
     updateBanner();
     layoutPages();
-    m_fit = true;
-    m_fitAction->setChecked(true);
-    setZoom(fitZoom());
-    m_view->scrollToPage(0);
+    if (m_keepView.active) {
+        // The file that was just saved, reopened: stay where we were.
+        m_keepView.active = false;
+        m_fit = m_keepView.fit;
+        m_fitAction->setChecked(m_fit);
+        m_page = qBound(0, m_keepView.page, qMax(0, info.pageCount - 1));
+        setZoom(m_fit ? fitZoom() : m_keepView.zoom);
+        m_view->scrollToPage(m_page);
+    } else {
+        m_fit = true;
+        m_fitAction->setChecked(true);
+        setZoom(fitZoom());
+        m_view->scrollToPage(0);
+    }
     onCurrentPageChanged(m_view->currentPage());
-    restartThumbnails();
+    restartThumbnails(true);
+    updateEditActions();
+}
+
+// ------------------------------------------------------------ page editing
+
+QList<int> MainWindow::selectedPages() const
+{
+    QList<int> rows;
+    for (QListWidgetItem *item : m_thumbnails->selectedItems())
+        rows.append(m_thumbnails->row(item));
+    if (rows.isEmpty() && m_info.pageCount > 0)
+        rows.append(m_page);
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+void MainWindow::applyEdit(const engine::EditState &state, const QString &description, int pageAfter)
+{
+    m_undo.append(m_edit);
+    m_undoText.append(description);
+    m_redo.clear();
+    m_redoText.clear();
+    m_edit = state;
+    m_dirty = true;
+    statusBar()->showMessage(tr("%1 (not saved yet)").arg(description), 8000);
+    sendEdit(pageAfter);
+}
+
+void MainWindow::sendEdit(int pageAfter)
+{
+    m_pageAfterEdit = pageAfter;
+    m_worker->setLatestBatch(++m_batchId);
+    emit requestEdits(m_edit, ++m_editId);
+    updateEditActions();
+}
+
+void MainWindow::onDocumentEdited(const engine::DocumentInfo &info, const QList<engine::PageInfo> &pages, int editId)
+{
+    if (editId != m_editId)
+        return; // a newer edit is on its way
+    m_editShown = editId;
+    m_info = info;
+    m_pages = pages;
+    m_sizes.clear();
+    for (const engine::PageInfo &page : pages)
+        m_sizes.append(page.size);
+    m_hits.clear();
+    m_currentHit = -1;
+    m_searchStatus->clear();
+    m_hoverPage = -1;
+    // Old results describe a document that no longer exists.
+    m_worker->setLatestPreflight(++m_preflightId);
+    m_preflight->setRunning(false);
+    m_preflight->setDocument(info.path, info.pdfxVersion);
+    m_allInks = QStringList{ QStringLiteral("Cyan"), QStringLiteral("Magenta"), QStringLiteral("Yellow"),
+                             QStringLiteral("Black") };
+    for (const engine::PageInfo &page : pages)
+        for (const QString &spot : page.spots)
+            if (!m_allInks.contains(spot))
+                m_allInks << spot;
+    m_panel->setInks(m_allInks);
+    {
+        QSignalBlocker block(m_pageSpin);
+        m_pageSpin->setRange(1, qMax(1, info.pageCount));
+    }
+    m_pageCount->setText(tr(" of %1 ").arg(info.pageCount));
+
+    const int page = qBound(0, m_pageAfterEdit, qMax(0, info.pageCount - 1));
+    layoutPages();
+    setZoom(m_fit ? fitZoom() : m_view->zoom());
+    m_page = page;
+    m_view->scrollToPage(page);
+    onCurrentPageChanged(m_view->currentPage());
+    restartThumbnails(true);
+    {
+        QSignalBlocker block(m_thumbnails);
+        m_thumbnails->clearSelection();
+        m_thumbnails->setCurrentRow(page);
+    }
+    updateBanner();
+    updateEditActions();
+}
+
+void MainWindow::updateEditActions()
+{
+    const QString name = QFileInfo(m_info.path).fileName();
+    setWindowTitle(name.isEmpty() ? QApplication::applicationDisplayName()
+                                  : QStringLiteral("%1%2 – %3")
+                                        .arg(name, m_dirty ? QStringLiteral("*") : QString(),
+                                             QApplication::applicationDisplayName()));
+    m_undoAction->setEnabled(!m_undo.isEmpty());
+    m_undoAction->setText(m_undo.isEmpty() ? tr("&Undo") : tr("&Undo: %1").arg(m_undoText.last()));
+    m_redoAction->setEnabled(!m_redo.isEmpty());
+    m_redoAction->setText(m_redo.isEmpty() ? tr("&Redo") : tr("&Redo: %1").arg(m_redoText.last()));
+    m_saveAction->setEnabled(m_dirty);
+}
+
+void MainWindow::undo()
+{
+    if (m_undo.isEmpty())
+        return;
+    m_redo.append(m_edit);
+    m_redoText.append(m_undoText.takeLast());
+    m_edit = m_undo.takeLast();
+    m_dirty = true; // even back at the start: the file on disk may be another one
+    if (m_undo.isEmpty() && m_edit.isOriginal())
+        m_dirty = false;
+    statusBar()->showMessage(tr("Undone: %1").arg(m_redoText.last()), 5000);
+    sendEdit(m_page);
+}
+
+void MainWindow::redo()
+{
+    if (m_redo.isEmpty())
+        return;
+    m_undo.append(m_edit);
+    m_undoText.append(m_redoText.takeLast());
+    m_edit = m_redo.takeLast();
+    m_dirty = true;
+    statusBar()->showMessage(tr("Redone: %1").arg(m_undoText.last()), 5000);
+    sendEdit(m_page);
+}
+
+void MainWindow::rotatePages(int degrees)
+{
+    if (m_info.pageCount == 0)
+        return;
+    engine::EditState s = m_edit;
+    const QList<int> rows = selectedPages();
+    for (int row : rows)
+        s.pages[row].rotate = ((s.pages[row].rotate + degrees) % 360 + 360) % 360;
+    applyEdit(s, rows.size() == 1 ? tr("Rotated page %1").arg(rows.first() + 1)
+                                  : tr("Rotated %1 pages").arg(rows.size()),
+              rows.first());
+}
+
+void MainWindow::deletePages()
+{
+    if (m_info.pageCount == 0)
+        return;
+    const QList<int> rows = selectedPages();
+    if (rows.size() >= m_edit.pages.size()) {
+        QMessageBox::information(this, tr("Delete pages"), tr("A PDF needs at least one page; not every page can be deleted."));
+        return;
+    }
+    engine::EditState s = m_edit;
+    for (int i = int(rows.size()) - 1; i >= 0; --i)
+        s.pages.removeAt(rows[i]);
+    applyEdit(s, rows.size() == 1 ? tr("Deleted page %1").arg(rows.first() + 1)
+                                  : tr("Deleted %1 pages").arg(rows.size()),
+              rows.first());
+}
+
+void MainWindow::insertPagesFromFiles()
+{
+    if (m_info.pageCount == 0)
+        return;
+    const QStringList files = QFileDialog::getOpenFileNames(
+        this, tr("Insert pages from"), QFileInfo(m_info.path).absolutePath(), tr("PDF files (*.pdf)"));
+    if (files.isEmpty())
+        return;
+    engine::EditState s = m_edit;
+    int at = selectedPages().last() + 1;
+    const int first = at;
+    int added = 0;
+    for (const QString &file : files) {
+        QString error;
+        auto doc = engine::Document::open(file, &error);
+        if (!doc || !doc->info().isPdf) {
+            QMessageBox::warning(this, tr("Insert pages"),
+                                 tr("%1 cannot be inserted:\n\n%2")
+                                     .arg(QDir::toNativeSeparators(file), doc ? tr("it is not a PDF") : error));
+            return;
+        }
+        s.files.append(QFileInfo(file).absoluteFilePath());
+        for (int i = 0; i < doc->info().pageCount; ++i) {
+            engine::EditedPage p;
+            p.file = int(s.files.size()) - 1;
+            p.page = i;
+            s.pages.insert(at++, p);
+            ++added;
+        }
+    }
+    applyEdit(s, added == 1 ? tr("Inserted 1 page") : tr("Inserted %1 pages").arg(added), first);
+}
+
+void MainWindow::insertBlankPage()
+{
+    if (m_info.pageCount == 0)
+        return;
+    const int after = selectedPages().last();
+    engine::EditState s = m_edit;
+    engine::EditedPage p;
+    p.blank = true;
+    p.blankSize = m_pages.value(after).size; // same size as the page it follows, as it is shown
+    s.pages.insert(after + 1, p);
+    applyEdit(s, tr("Inserted a blank page"), after + 1);
+}
+
+void MainWindow::editPageBoxes()
+{
+    if (m_info.pageCount == 0)
+        return;
+    const QList<int> rows = selectedPages();
+    PageBoxesDialog dialog(m_pages.value(rows.first()), int(rows.size()), m_info.pageCount, this);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    const engine::BoxEdit e = dialog.edit();
+    if (e.isEmpty())
+        return;
+    engine::EditState s = m_edit;
+    QList<int> pages = rows;
+    if (dialog.allPages()) {
+        pages.clear();
+        for (int i = 0; i < s.pages.size(); ++i)
+            pages.append(i);
+    }
+    for (int row : pages)
+        s.pages[row].boxes.append(e);
+    applyEdit(s, pages.size() == 1 ? tr("Changed the page boxes of page %1").arg(pages.first() + 1)
+                                   : tr("Changed the page boxes of %1 pages").arg(pages.size()),
+              m_page);
+}
+
+void MainWindow::onThumbnailsReordered()
+{
+    // Each item remembers which page it showed; their new order is the new page order.
+    engine::EditState s = m_edit;
+    s.pages.clear();
+    int firstMoved = -1;
+    for (int row = 0; row < m_thumbnails->count(); ++row) {
+        const int from = m_thumbnails->item(row)->data(Qt::UserRole).toInt();
+        if (from < 0 || from >= m_edit.pages.size())
+            return; // not a list made for this document
+        s.pages.append(m_edit.pages[from]);
+        if (from != row && firstMoved < 0)
+            firstMoved = row;
+    }
+    if (firstMoved < 0 || s.pages.size() != m_edit.pages.size())
+        return;
+    int target = 0;
+    for (QListWidgetItem *item : m_thumbnails->selectedItems())
+        target = m_thumbnails->row(item);
+    applyEdit(s, tr("Moved pages"), target);
+}
+
+void MainWindow::showThumbnailMenu(const QPoint &pos)
+{
+    if (m_info.pageCount == 0)
+        return;
+    if (QListWidgetItem *item = m_thumbnails->itemAt(pos); item && !item->isSelected()) {
+        m_thumbnails->clearSelection();
+        item->setSelected(true);
+    }
+    QMenu menu(this);
+    for (const char *id : { "pages.rotateLeft", "pages.rotateRight", "pages.rotate180", "-", "pages.delete", "-",
+                            "pages.insertFile", "pages.insertBlank", "-", "pages.boxes" }) {
+        if (QLatin1String(id) == QLatin1String("-"))
+            menu.addSeparator();
+        else
+            menu.addAction(m_items.value(QLatin1String(id)));
+    }
+    menu.exec(m_thumbnails->viewport()->mapToGlobal(pos));
+}
+
+void MainWindow::save()
+{
+    if (m_info.pageCount == 0)
+        return;
+    // Only files this app wrote are overwritten without asking; anything else
+    // is saved under a new name.
+    if (m_savedThisSession.contains(m_info.path))
+        saveTo(m_info.path);
+    else
+        saveAs();
+}
+
+void MainWindow::saveAs()
+{
+    if (m_info.pageCount == 0)
+        return;
+    const QFileInfo current(m_info.path);
+    const QString suggestion =
+        current.absolutePath() + QLatin1Char('/') + current.completeBaseName() + tr("-edited") + QStringLiteral(".pdf");
+    QString path = QFileDialog::getSaveFileName(this, tr("Save as"), suggestion, tr("PDF files (*.pdf)"), nullptr,
+                                                QFileDialog::DontConfirmOverwrite);
+    if (path.isEmpty())
+        return;
+    if (!path.endsWith(QLatin1String(".pdf"), Qt::CaseInsensitive))
+        path += QStringLiteral(".pdf");
+    if (QFileInfo(path) == current) {
+        if (QMessageBox::warning(this, tr("Replace the original?"),
+                                 tr("This replaces the original file\n%1\n\nThe new file is checked before it "
+                                    "replaces the original, but the original cannot be brought back afterwards.")
+                                     .arg(QDir::toNativeSeparators(path)),
+                                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel)
+            != QMessageBox::Yes)
+            return;
+    } else if (QFile::exists(path)) {
+        if (QMessageBox::question(this, tr("Save as"),
+                                  tr("%1 already exists. Replace it?").arg(QDir::toNativeSeparators(path)))
+            != QMessageBox::Yes)
+            return;
+    }
+    saveTo(path);
+}
+
+void MainWindow::saveTo(const QString &path)
+{
+    statusBar()->showMessage(tr("Saving and checking %1…").arg(QDir::toNativeSeparators(path)));
+    emit requestSave(QFileInfo(path).absoluteFilePath(), ++m_saveId);
+}
+
+void MainWindow::onSaveFinished(bool ok, const QString &path, const QString &message, int saveId)
+{
+    if (saveId != m_saveId)
+        return;
+    if (!ok) {
+        statusBar()->clearMessage();
+        QMessageBox::warning(this, tr("Not saved"), message);
+        return;
+    }
+    m_savedThisSession.append(path);
+    // The saved file becomes the document, so further changes start from it.
+    m_dirty = false;
+    m_keepView = { true, m_page, m_view->zoom(), m_fit };
+    openFile(path);
+    statusBar()->showMessage(tr("Saved and checked: %1").arg(QDir::toNativeSeparators(path)), 10000);
+}
+
+bool MainWindow::confirmDiscard()
+{
+    if (!m_dirty || !m_confirmDiscard)
+        return true;
+    const auto answer = QMessageBox::question(
+        this, tr("Unsaved changes"),
+        tr("%1 has page changes that are not saved. Save them first?").arg(QFileInfo(m_info.path).fileName()),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+    if (answer == QMessageBox::Discard)
+        return true;
+    if (answer == QMessageBox::Save)
+        save(); // asynchronous: the open or close is not carried out now
+    return false;
 }
 
 QSizeF MainWindow::viewSize(int page) const
@@ -679,18 +1109,19 @@ void MainWindow::rotateBy(int degrees)
         startSearch(); // result positions depend on the rotation
 }
 
-void MainWindow::restartThumbnails()
+void MainWindow::restartThumbnails(bool rebuild)
 {
     ++m_thumbGeneration;
     m_nextThumbnail = 0;
     QSignalBlocker block(m_thumbnails);
-    if (m_thumbnails->count() != m_info.pageCount) {
+    if (rebuild || m_thumbnails->count() != m_info.pageCount) {
         m_thumbnails->clear();
         QPixmap blank(kThumbnailSize, kThumbnailSize);
         blank.fill(Qt::transparent);
         for (int i = 0; i < m_info.pageCount; ++i) {
             auto *item = new QListWidgetItem(QIcon(blank), QString::number(i + 1), m_thumbnails);
             item->setTextAlignment(Qt::AlignHCenter);
+            item->setData(Qt::UserRole, i); // the page it shows, to work out a new order after dragging
         }
     }
     m_thumbnails->setCurrentRow(m_page);
@@ -1222,6 +1653,10 @@ void MainWindow::showEvent(QShowEvent *event)
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (!confirmDiscard()) {
+        event->ignore();
+        return;
+    }
     QSettings settings;
     settings.setValue(QStringLiteral("outputPreviewGeometry"), m_previewWindow->geometry());
     settings.setValue(QStringLiteral("outputPreviewVisible"), m_previewWindow->isVisible());

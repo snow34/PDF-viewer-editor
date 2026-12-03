@@ -7,7 +7,8 @@ profile.
 
 It is open source (AGPL-3.0) and built with C++, Qt 6 and MuPDF.
 
-> **Status:** early version. Viewing, Output Preview and PDF/X checking work.
+> **Status:** early version. Viewing, Output Preview, PDF/X checking and page
+> editing (order, rotation, delete, insert/merge, page boxes) work.
 > Fixing problems automatically and editing are planned but not built yet.
 > Available for Windows (installer) and Linux (build it yourself). No macOS
 > version yet.
@@ -70,6 +71,65 @@ their title to another side or out into their own window.
   within a moment: only the part on screen is drawn at the new size.
 - If no CMYK profile is selected, colours on screen are only approximate and
   the Output Preview window says so. Ink percentages are still correct.
+
+## How to edit pages
+
+Everything below works on whole pages; what is printed on them is never
+changed. Every change can be undone with **Edit > Undo** (Ctrl+Z) and redone
+with **Edit > Redo**. The window title shows a `*` while there are unsaved
+changes.
+
+First choose the pages in the **Pages** panel on the left: click one, hold
+Ctrl to add pages, Shift for a range. With nothing chosen, the page in the
+middle of the window is used. The commands are in the **Pages** menu and when
+you right-click a page in the panel.
+
+| You want to… | How |
+|---|---|
+| Change the page order | Drag pages up or down in the Pages panel. |
+| Rotate pages for good | **Pages > Rotate pages left / right / 180°**. Unlike View > Rotate, this changes the file. |
+| Remove pages | **Pages > Delete pages**, or press Delete in the Pages panel. |
+| Add another PDF (merge) | **Pages > Insert pages from file…**: all pages of the chosen PDFs are inserted after the selected page. Choose several files at once to merge them. |
+| Add an empty page | **Pages > Insert blank page**: the same size as the selected page, inserted after it. |
+| Set the trim, bleed or crop | **Pages > Page boxes…**, see below. |
+
+### Page boxes
+
+**Pages > Page boxes…** sets the boxes for the selected pages or for all
+pages:
+
+- **TrimBox** (the finished size): keep, remove, set a finished size that is
+  centred on the sheet (for example 210 × 297 mm), or set it by its distance
+  from the sheet edges.
+- **BleedBox**: keep, remove, the TrimBox plus a bleed on every side (3 mm by
+  default), or the whole sheet.
+- **CropBox** (what viewers show): keep, remove, or the same as the sheet,
+  the BleedBox or the TrimBox.
+- **ArtBox**: keep or remove. PDF/X allows a TrimBox or an ArtBox, not both.
+
+Sizes are measured on the sheet as it is stored, before the page's own
+rotation. A missing TrimBox reported by Preflight is fixed this way: set the
+TrimBox for all pages, save, and check again.
+
+### Saving
+
+- **File > Save as…** (Ctrl+Shift+S) writes a new file. The suggested name is
+  the original name with `-edited` added.
+- **File > Save** (Ctrl+S) also asks for a new name the first time, so the
+  original file is never overwritten by accident. To replace the original,
+  choose its name in Save as and confirm the warning.
+- Before a saved file replaces anything, it is checked: it must open without
+  repair, have the right pages in the right order, every page's content and
+  resources must be identical to the original page, rotations must be as
+  intended, and pages whose placement did not change must look exactly as
+  before. If any check fails, nothing is replaced and you see why.
+- After saving, the saved file is shown. Undo history starts again from it.
+- Everything that is not a page is kept from the original file: the PDF/X
+  marker, output intent, metadata, layers.
+
+If you try to close the window or open another file with unsaved changes, the
+app asks whether to save them first. Choosing **Save** saves; open or close
+again afterwards.
 
 ## How to check a file against PDF/X (Preflight)
 
@@ -231,8 +291,8 @@ them correctly.
 1. **Rest of the viewer:** a macOS version.
 2. **Preflight fix-ups:** repair what the check finds (convert colours,
    embed fonts, set page boxes, set the output intent), and PDF/X-6.
-3. **Editing:** move, delete and recolour objects; reorder and rotate pages —
-   with checks after every save so the file is never damaged.
+3. **Editing objects:** move, delete and recolour objects, with the same
+   checks after every save.
 4. **Text editing.**
 
 ## For developers

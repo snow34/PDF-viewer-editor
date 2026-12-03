@@ -3,6 +3,7 @@
 #include "Customization.h"
 #include "TileKey.h"
 #include "engine/Compositor.h"
+#include "engine/Edit.h"
 #include "engine/ProfileLibrary.h"
 #include "engine/Types.h"
 #include "preflight/Types.h"
@@ -35,6 +36,13 @@ public:
     ~MainWindow() override;
 
     void openFile(const QString &path);
+    // Saves the edited document to `path` without asking (tests; Save As uses it).
+    void saveTo(const QString &path);
+    bool hasUnsavedChanges() const { return m_dirty; }
+    // True from a page change until the changed document is shown.
+    bool editInProgress() const { return m_editShown != m_editId; }
+    // Tests switch off the "save changes?" question.
+    void setConfirmDiscard(bool on) { m_confirmDiscard = on; }
     // Saves a picture of the window once the next page has been drawn, then quits.
     void screenshotWhenReady(const QString &file) { m_screenshot = file; }
 
@@ -49,6 +57,8 @@ signals:
     void requestSearch(const QString &text, int rotation, int searchId);
     void requestInspect(int page, QPointF point, int rotation);
     void requestPreflight(int standard, int checkId);
+    void requestEdits(const engine::EditState &state, int editId);
+    void requestSave(const QString &path, int saveId);
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -66,6 +76,25 @@ private:
     void showItemList();
     void resetCustomization();
     void chooseFile();
+    // Page editing.
+    QList<int> selectedPages() const;
+    void applyEdit(const engine::EditState &state, const QString &description, int pageAfter);
+    void sendEdit(int pageAfter);
+    void onDocumentEdited(const engine::DocumentInfo &info, const QList<engine::PageInfo> &pages, int editId);
+    void undo();
+    void redo();
+    void rotatePages(int degrees);
+    void deletePages();
+    void insertPagesFromFiles();
+    void insertBlankPage();
+    void editPageBoxes();
+    void onThumbnailsReordered();
+    void showThumbnailMenu(const QPoint &pos);
+    void save();
+    void saveAs();
+    void onSaveFinished(bool ok, const QString &path, const QString &message, int saveId);
+    bool confirmDiscard(); // false: the user wants to keep the changes
+    void updateEditActions();
     void onOpened(const engine::DocumentInfo &info, const QList<engine::PageInfo> &pages);
     void layoutPages();
     engine::PageBoxes rotatedBoxes(int page) const;
@@ -80,7 +109,7 @@ private:
     void maybeTakeScreenshot();
     void onThumbnail(int page, const QImage &image, int generation);
     void requestNextThumbnail(int page);
-    void restartThumbnails();
+    void restartThumbnails(bool rebuild = false);
     void rotateBy(int degrees);
     QSizeF viewSize(int page) const;
     engine::CompositeOptions compositeOptions() const;
@@ -145,6 +174,28 @@ private:
     double m_zoom = 1.0;
     bool m_fit = true;
     int m_rotation = 0;
+
+    // Page editing: the current edit, what undo and redo go back to, and
+    // whether there is anything unsaved.
+    engine::EditState m_edit;
+    QList<engine::EditState> m_undo, m_redo;
+    QList<QString> m_undoText, m_redoText;
+    int m_editId = 0;
+    int m_editShown = 0;
+    int m_pageAfterEdit = 0;
+    bool m_dirty = false;
+    bool m_confirmDiscard = true;
+    int m_saveId = 0;
+    QStringList m_savedThisSession; // files written by this app: Save overwrites them without asking
+    struct KeepView {
+        bool active = false;
+        int page = 0;
+        double zoom = 1.0;
+        bool fit = true;
+    } m_keepView; // restore the view after a saved file is reopened
+    QAction *m_undoAction = nullptr;
+    QAction *m_redoAction = nullptr;
+    QAction *m_saveAction = nullptr;
 
     QDockWidget *m_thumbnailDock;
     QListWidget *m_thumbnails;

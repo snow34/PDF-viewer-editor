@@ -3,6 +3,12 @@
 #include "preflight/Preflight.h"
 
 
+void RenderWorker::loadPages(QList<engine::PageInfo> *pages)
+{
+    for (int i = 0; i < m_doc->info().pageCount; ++i)
+        pages->append(m_doc->pageInfo(i));
+}
+
 void RenderWorker::openDocument(const QString &path)
 {
     QString error;
@@ -12,10 +18,45 @@ void RenderWorker::openDocument(const QString &path)
         return;
     }
     m_doc = std::move(doc);
+    m_state = engine::EditState::original(path, m_doc->info().pageCount);
+    m_pdf.clear();
     QList<engine::PageInfo> pages;
-    for (int i = 0; i < m_doc->info().pageCount; ++i)
-        pages.append(m_doc->pageInfo(i));
+    loadPages(&pages);
     emit documentOpened(m_doc->info(), pages);
+}
+
+void RenderWorker::applyEdits(const engine::EditState &state, int editId)
+{
+    QString error;
+    QByteArray pdf;
+    std::unique_ptr<engine::Document> doc;
+    if (state.isOriginal()) {
+        doc = engine::Document::open(state.files.value(0), &error); // back to the file as it is
+    } else {
+        pdf = engine::buildPdf(state, &error);
+        if (!pdf.isEmpty())
+            doc = engine::Document::openBuffer(pdf, state.files.value(0), &error);
+    }
+    if (!doc) {
+        emit editFailed(error, editId);
+        return;
+    }
+    m_doc = std::move(doc);
+    m_state = state;
+    m_pdf = pdf;
+    QList<engine::PageInfo> pages;
+    loadPages(&pages);
+    emit documentEdited(m_doc->info(), pages, editId);
+}
+
+void RenderWorker::save(const QString &path, int saveId)
+{
+    QString error;
+    QByteArray pdf = m_pdf;
+    if (pdf.isEmpty()) // nothing edited: save a copy, rebuilt the same way
+        pdf = engine::buildPdf(m_state, &error);
+    const bool ok = !pdf.isEmpty() && engine::saveVerified(pdf, m_state, path, &error);
+    emit saveFinished(ok, path, error, saveId);
 }
 
 void RenderWorker::renderTiles(const QList<TileKey> &tiles, double zoom, int rotation, int generation, int batchId)

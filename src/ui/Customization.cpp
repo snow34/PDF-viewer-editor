@@ -12,20 +12,24 @@ namespace {
 
 const char kDefaultLayout[] = R"({
   "toolbar": [
-    "file.open", "-",
+    "file.open", "file.save", "-",
     "view.previousPage", "pageNumber", "view.nextPage", "-",
     "view.zoomOut", "view.zoomIn", "view.fitPage", "-",
     "view.rotateLeft", "view.rotateRight", "-",
     "edit.find", "tools.preflight", "tools.profiles"
   ],
   "menus": [
-    { "title": "&File", "items": ["file.open", "file.recent", "file.properties", "-", "file.quit"] },
-    { "title": "&Edit", "items": ["edit.find", "edit.findNext", "edit.findPrevious"] },
+    { "title": "&File", "items": ["file.open", "file.recent", "-", "file.save", "file.saveAs", "-",
+                                  "file.properties", "-", "file.quit"] },
+    { "title": "&Edit", "items": ["edit.undo", "edit.redo", "-", "edit.find", "edit.findNext", "edit.findPrevious"] },
     { "title": "&View", "items": ["view.zoomIn", "view.zoomOut", "view.actualSize", "view.fitPage", "-",
                                   "view.rotateLeft", "view.rotateRight", "-",
                                   "view.previousPage", "view.nextPage", "-",
                                   "view.boxTrim", "view.boxBleed", "view.boxCrop", "view.boxArt",
                                   "view.boxMedia"] },
+    { "title": "&Pages", "items": ["pages.rotateLeft", "pages.rotateRight", "pages.rotate180", "-",
+                                   "pages.delete", "-", "pages.insertFile", "pages.insertBlank", "-",
+                                   "pages.boxes"] },
     { "title": "&Tools", "items": ["tools.preflight", "tools.profiles"] },
     { "title": "&Window", "items": ["window.outputPreview", "window.thumbnails", "window.inspector",
                                     "window.preflight"] },

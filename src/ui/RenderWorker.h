@@ -3,6 +3,7 @@
 
 #include "engine/Compositor.h"
 #include "engine/Document.h"
+#include "engine/Edit.h"
 #include "TileKey.h"
 #include "preflight/Types.h"
 
@@ -21,6 +22,11 @@ public:
 
 public slots:
     void openDocument(const QString &path);
+    // Rebuilds the document from its source files as `state` describes and
+    // shows the result. The original files are never changed.
+    void applyEdits(const engine::EditState &state, int editId);
+    // Writes the edited document to `path`, checked before it replaces anything.
+    void save(const QString &path, int saveId);
     // Renders tiles in the given order until a newer batch is announced.
     void renderTiles(const QList<TileKey> &tiles, double zoom, int rotation, int generation, int batchId);
     // Small render for the thumbnails panel, fitted into a square of `size` pixels.
@@ -36,6 +42,9 @@ public slots:
 signals:
     void documentOpened(const engine::DocumentInfo &info, const QList<engine::PageInfo> &pages);
     void openFailed(const QString &path, const QString &error);
+    void documentEdited(const engine::DocumentInfo &info, const QList<engine::PageInfo> &pages, int editId);
+    void editFailed(const QString &error, int editId);
+    void saveFinished(bool ok, const QString &path, const QString &message, int saveId);
     void tileRendered(const TileKey &key, const engine::PageRender &render, int generation);
     void thumbnailRendered(int page, const QImage &image, int generation);
     void searchFinished(const QString &text, const QList<engine::SearchHit> &hits, int searchId);
@@ -44,7 +53,11 @@ signals:
     void preflightFinished(const preflight::Report &report, int checkId);
 
 private:
+    void loadPages(QList<engine::PageInfo> *pages);
+
     std::unique_ptr<engine::Document> m_doc;
+    engine::EditState m_state; // what m_doc shows
+    QByteArray m_pdf;          // the edited document; empty while it is the file as opened
     std::atomic<int> m_latestBatch{ 0 };
     std::atomic<int> m_latestSearch{ 0 };
     std::atomic<int> m_latestPreflight{ 0 };

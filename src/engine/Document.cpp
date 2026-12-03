@@ -167,6 +167,16 @@ void inspectShade(fz_context *ctx, fz_device *dev, fz_shade *shade, fz_matrix ct
 
 std::unique_ptr<Document> Document::open(const QString &path, QString *error)
 {
+    return openImpl(path, nullptr, error);
+}
+
+std::unique_ptr<Document> Document::openBuffer(const QByteArray &pdf, const QString &displayPath, QString *error)
+{
+    return openImpl(displayPath, &pdf, error);
+}
+
+std::unique_ptr<Document> Document::openImpl(const QString &path, const QByteArray *pdf, QString *error)
+{
     std::unique_ptr<Document> d(new Document);
     d->m_ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
     if (!d->m_ctx) {
@@ -181,13 +191,30 @@ std::unique_ptr<Document> Document::open(const QString &path, QString *error)
     const QByteArray file = QFile::encodeName(path);
 #endif
     char message[256] = "";
+    fz_buffer *buf = nullptr;
+    fz_stream *stream = nullptr;
+    fz_var(buf);
+    fz_var(stream);
     fz_try(ctx)
     {
         fz_register_document_handlers(ctx);
-        d->m_doc = fz_open_document(ctx, file.constData());
+        if (pdf) {
+            // The document keeps the stream, and the stream its own copy of the bytes.
+            buf = fz_new_buffer_from_copied_data(ctx, reinterpret_cast<const unsigned char *>(pdf->constData()),
+                                                 size_t(pdf->size()));
+            stream = fz_open_buffer(ctx, buf);
+            d->m_doc = fz_open_document_with_stream(ctx, "application/pdf", stream);
+        } else {
+            d->m_doc = fz_open_document(ctx, file.constData());
+        }
         if (fz_needs_password(ctx, d->m_doc))
             fz_throw(ctx, FZ_ERROR_GENERIC, "The document is password protected.");
         d->m_info.pageCount = fz_count_pages(ctx, d->m_doc);
+    }
+    fz_always(ctx)
+    {
+        fz_drop_stream(ctx, stream);
+        fz_drop_buffer(ctx, buf);
     }
     fz_catch(ctx)
     {
