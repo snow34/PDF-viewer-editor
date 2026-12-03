@@ -20,6 +20,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMenuBar>
 #include <QStatusBar>
 #include <QTemporaryDir>
@@ -36,6 +37,16 @@ class TestUi : public QObject {
     PageView *view = nullptr;
     QWidget *canvas = nullptr; // the view's viewport: where pages are painted and mouse events go
     QTemporaryDir configDir;
+    QStringList unexpectedMessages; // message boxes the app showed during a test
+
+    // Fails the test with the texts of any message boxes that appeared.
+    bool noMessages()
+    {
+        if (unexpectedMessages.isEmpty())
+            return true;
+        qWarning() << "message boxes:" << unexpectedMessages;
+        return false;
+    }
 
     QStringList toolbarTexts() const
     {
@@ -103,6 +114,16 @@ private slots:
         qputenv("PREPRESSPDF_CONFIG_DIR", configDir.path().toLocal8Bit());
         window = new MainWindow;
         window->setConfirmDiscard(false); // no "save changes?" questions during the tests
+        // A message box would block the test until it times out: close it and
+        // remember its text, so the test fails with the reason instead.
+        auto *watcher = new QTimer(this);
+        connect(watcher, &QTimer::timeout, this, [this] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                unexpectedMessages << box->text();
+                box->reject();
+            }
+        });
+        watcher->start(200);
         window->show();
         QVERIFY(QTest::qWaitForWindowExposed(window));
         inks = window->findChild<QTreeWidget *>(QStringLiteral("inks"));
@@ -574,6 +595,7 @@ private slots:
         QVERIFY2(action("Insert blank page"), "no action Insert blank page");
         action("Insert blank page")->trigger();
         QTRY_VERIFY(!window->editInProgress());
+        QVERIFY(noMessages());
         QTRY_COMPARE(pageCount(), 3);
         QTRY_VERIFY(view->isComplete());
         QVERIFY(window->windowTitle().startsWith("x1a_two_pages.pdf*"));
@@ -584,11 +606,13 @@ private slots:
         QVERIFY2(action("Undo: Inserted a blank page"), "no action Undo: Inserted a blank page");
         action("Undo: Inserted a blank page")->trigger();
         QTRY_VERIFY(!window->editInProgress());
+        QVERIFY(noMessages());
         QTRY_COMPARE(pageCount(), 2);
         QTRY_VERIFY(!window->windowTitle().contains('*')); // back to the file as it is
         QVERIFY2(action("Redo: Inserted a blank page"), "no action Redo: Inserted a blank page");
         action("Redo: Inserted a blank page")->trigger();
         QTRY_VERIFY(!window->editInProgress());
+        QVERIFY(noMessages());
         QTRY_COMPARE(pageCount(), 3);
 
         // Rotate the red page (now page 3) a quarter turn: its square at
@@ -599,6 +623,7 @@ private slots:
         QVERIFY2(action("Rotate pages right"), "no action Rotate pages right");
         action("Rotate pages right")->trigger();
         QTRY_VERIFY(!window->editInProgress());
+        QVERIFY(noMessages());
         QTRY_VERIFY(view->isComplete() && reddish(canvas->grab().toImage().pixelColor(viewPos(125, 125, 2))));
 
         // Delete the blank page, then drag the red page to the front.
@@ -606,11 +631,13 @@ private slots:
         QVERIFY2(action("Delete pages"), "no action Delete pages");
         action("Delete pages")->trigger();
         QTRY_VERIFY(!window->editInProgress());
+        QVERIFY(noMessages());
         QTRY_COMPARE(pageCount(), 2);
         QTRY_VERIFY(view->isComplete());
         thumbs->model()->moveRow(QModelIndex(), 1, QModelIndex(), 0); // what a drop in the list does
         QCoreApplication::processEvents(); // the move is handled once the drop is over
         QTRY_VERIFY(!window->editInProgress());
+        QVERIFY(noMessages());
         QTRY_VERIFY(view->isComplete() && reddish(canvas->grab().toImage().pixelColor(viewPos(125, 125, 0))));
         QTRY_VERIFY(shown(150, 150, 1).lightness() < 40); // black page second
 
@@ -633,6 +660,7 @@ private slots:
         action("Page boxes…")->trigger();
         QTRY_VERIFY(window->statusBar()->currentMessage().contains("page boxes of 2 pages"));
         QTRY_VERIFY(!window->editInProgress());
+        QVERIFY(noMessages());
 
         // Merge: insert all pages of ink_patches.pdf after the last page.
         select({ 1 });
@@ -646,6 +674,7 @@ private slots:
         action("Insert pages from file…")->trigger();
         QTRY_COMPARE(pageCount(), 3);
         QTRY_VERIFY(!window->editInProgress());
+        QVERIFY(noMessages());
         QTRY_VERIFY(window->findChild<QTreeWidget *>(QStringLiteral("inks"))->topLevelItemCount() == 5); // its spot ink
         QCOMPARE(thumbs->count(), 3);
         QVERIFY(thumbs->visualItemRect(thumbs->item(2)).isValid()); // and the list really shows it
@@ -659,7 +688,9 @@ private slots:
         QTemporaryDir out;
         const QString saved = out.filePath("saved.pdf");
         window->saveTo(saved);
-        QTRY_VERIFY_WITH_TIMEOUT(window->windowTitle().startsWith("saved.pdf –"), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(window->windowTitle().startsWith("saved.pdf –") || !unexpectedMessages.isEmpty(),
+                                 15000);
+        QVERIFY(noMessages());
         QVERIFY(!window->hasUnsavedChanges());
         QTRY_VERIFY(window->statusBar()->currentMessage().contains("Saved and checked"));
         QString error;

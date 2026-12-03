@@ -56,13 +56,16 @@ jobs:
           cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
-      # If a test crashes its own output can be lost; run the window test again
-      # writing straight to a file, line by line, and show that.
-      - name: Window test log
+      # On Windows a failing test's own output can be lost; run every suite
+      # again writing straight to a file, with a time limit, and show the files.
+      - name: Test logs
         if: failure()
         run: |
-          QT_QPA_PLATFORM=offscreen build/test_ui.exe -v1 -o test_ui.log,txt || true
-          cat test_ui.log || true
+          for t in test_engine test_preflight test_edit test_hidpi test_ui; do
+            echo "===== $t"
+            QT_QPA_PLATFORM=offscreen QTEST_FUNCTION_TIMEOUT=60000 timeout 240 build/$t.exe -v1 -o $t.log,txt || true
+            grep -vE 'QWARN|propagateSizeHints|raise\(\)' $t.log || true
+          done
       - name: Build installer
         run: |
           version=$(sed -n 's/^project(PrepressPdf VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
