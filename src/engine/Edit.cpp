@@ -7,7 +7,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QSet>
-#include <QTemporaryFile>
+#include <QRandomGenerator>
 
 #include <cstring>
 #include <memory>
@@ -483,18 +483,35 @@ QStringList verifySaved(const QString &path, const EditState &state)
 
 bool saveVerified(const QByteArray &pdf, const EditState &state, const QString &target, QString *error)
 {
+    // A plain file with a unique name next to the target: QTemporaryFile keeps
+    // a hold on its file on Windows, so it cannot be renamed into place.
     const QFileInfo info(target);
-    QTemporaryFile temp(info.absolutePath() + QStringLiteral("/.%1-XXXXXX.pdf").arg(info.completeBaseName()));
-    temp.setAutoRemove(true);
-    if (!temp.open() || temp.write(pdf) != pdf.size() || !temp.flush()) {
-        if (error)
-            *error = QStringLiteral("Could not write to %1.").arg(QDir::toNativeSeparators(info.absolutePath()));
-        return false;
+    QString tempPath;
+    for (int attempt = 0; attempt < 100 && tempPath.isEmpty(); ++attempt) {
+        const QString candidate = info.absolutePath()
+                                  + QStringLiteral("/.%1-%2.pdf")
+                                        .arg(info.completeBaseName())
+                                        .arg(QRandomGenerator::global()->generate(), 8, 16, QLatin1Char('0'));
+        if (!QFile::exists(candidate))
+            tempPath = candidate;
     }
-    temp.close();
+    {
+        QFile temp(tempPath);
+        if (tempPath.isEmpty() || !temp.open(QIODevice::WriteOnly | QIODevice::NewOnly) || temp.write(pdf) != pdf.size()
+            || !temp.flush()) {
+            if (temp.isOpen()) {
+                temp.close();
+                QFile::remove(tempPath);
+            }
+            if (error)
+                *error = QStringLiteral("Could not write to %1.").arg(QDir::toNativeSeparators(info.absolutePath()));
+            return false;
+        }
+    } // closed here
 
-    const QStringList problems = verifySaved(temp.fileName(), state);
+    const QStringList problems = verifySaved(tempPath, state);
     if (!problems.isEmpty()) {
+        QFile::remove(tempPath);
         if (error)
             *error = QStringLiteral("The file was not saved because the check after writing failed:\n- %1")
                          .arg(problems.join(QStringLiteral("\n- ")));
@@ -508,20 +525,21 @@ bool saveVerified(const QByteArray &pdf, const EditState &state, const QString &
     if (replacing) {
         QFile::remove(backup);
         if (!QFile::rename(target, backup)) {
+            QFile::remove(tempPath);
             if (error)
                 *error = QStringLiteral("%1 could not be replaced (is it open in another program?).")
                              .arg(QDir::toNativeSeparators(target));
             return false;
         }
     }
-    if (!QFile::rename(temp.fileName(), target)) {
+    if (!QFile::rename(tempPath, target)) {
+        QFile::remove(tempPath);
         if (replacing)
             QFile::rename(backup, target);
         if (error)
             *error = QStringLiteral("Could not create %1.").arg(QDir::toNativeSeparators(target));
         return false;
     }
-    temp.setAutoRemove(false); // it has become the target
     if (replacing)
         QFile::remove(backup);
     return true;
